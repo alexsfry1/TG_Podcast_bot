@@ -1,6 +1,8 @@
 import asyncio
+import calendar
 import json
 import logging
+import math
 import os
 import re
 import subprocess
@@ -8,6 +10,7 @@ import tempfile
 import time
 from html import unescape
 from typing import Any, Awaitable, Callable, Dict, List, Optional
+from urllib.parse import urlparse
 
 import feedparser
 import requests
@@ -43,6 +46,27 @@ DEFAULT_LANGUAGE = "ru"
 SUPPORTED_LANGUAGES = ("ru", "en")
 DEFAULT_AUTO_CHECK_ENABLED = True
 DEFAULT_AUTO_CHECK_INTERVAL_SECONDS = 24 * 60 * 60
+AUTO_CHECK_JOB_NAME = "auto_check"
+AUTO_CHECK_CONFIG_KEYS = ("auto_check_enabled", "auto_check_interval_seconds")
+HTTP_HEADERS = {"User-Agent": "tg-podcast-bot/1.0"}
+NON_RETRYABLE_EXEMPT_STATUSES = (408, 429)
+TRANSCODE_TIMEOUT_SECONDS = 30 * 60
+FFMPEG_SHORT_TIMEOUT_SECONDS = 60
+AUDIO_SEND_MODES = ("auto", "upload", "url")
+# Config keys whose values are always stored as strings by /update_config.
+STRING_CONFIG_KEYS = (
+    "bot_token",
+    "rss_url",
+    "last_published_id",
+    "process_all_last_id",
+    "language",
+    "audio_send_mode",
+)
+# Allowed values for string config keys that have a fixed set of options.
+CONFIG_ALLOWED_VALUES = {
+    "language": SUPPORTED_LANGUAGES,
+    "audio_send_mode": AUDIO_SEND_MODES,
+}
 
 MESSAGES = {
     "ru": {
@@ -91,6 +115,8 @@ MESSAGES = {
         "help_set_language": "/set_language en|ru - переключает язык бота",
         "help_help": "/help - выводит список доступных команд",
         "myid_reply": "Ваш ID: {user_id}",
+        "skipped_no_audio": "Пропускаю выпуск без аудио: {title}",
+        "config_value_invalid": "Недопустимое значение {name}: {value}. Допустимо: {allowed}",
     },
     "en": {
         "id_not_found": "Could not get your ID.",
@@ -138,6 +164,8 @@ MESSAGES = {
         "help_set_language": "/set_language en|ru - switches bot language",
         "help_help": "/help - shows available commands",
         "myid_reply": "Your ID: {user_id}",
+        "skipped_no_audio": "Skipping episode without audio: {title}",
+        "config_value_invalid": "Invalid value for {name}: {value}. Allowed: {allowed}",
     },
 }
 FALLBACK_AUDIO_ERRORS = (
@@ -151,6 +179,14 @@ FALLBACK_AUDIO_ERRORS = (
 
 class AudioTooLargeError(RuntimeError):
     pass
+
+
+class NoAudioError(RuntimeError):
+    pass
+
+
+def config_str(value: Any) -> str:
+    return "" if value is None else str(value)
 
 
 def load_config(path: str) -> Dict[str, Any]:
@@ -235,7 +271,7 @@ def get_max_upload_bytes(config: Dict[str, Any]) -> int:
         value = float(raw_value)
     except (TypeError, ValueError):
         return DEFAULT_MAX_UPLOAD_BYTES
-    if value <= 0:
+    if not math.isfinite(value) or value <= 0:
         return DEFAULT_MAX_UPLOAD_BYTES
     return int(value * 1024 * 1024)
 
@@ -248,7 +284,7 @@ def get_max_source_bytes(config: Dict[str, Any]) -> int:
         value = float(raw_value)
     except (TypeError, ValueError):
         return DEFAULT_MAX_SOURCE_BYTES
-    if value <= 0:
+    if not math.isfinite(value) or value <= 0:
         return DEFAULT_MAX_SOURCE_BYTES
     return int(value * 1024 * 1024)
 
@@ -261,7 +297,7 @@ def get_max_thumb_source_bytes(config: Dict[str, Any]) -> int:
         value = float(raw_value)
     except (TypeError, ValueError):
         return DEFAULT_MAX_THUMB_BYTES
-    if value <= 0:
+    if not math.isfinite(value) or value <= 0:
         return DEFAULT_MAX_THUMB_BYTES
     return int(value * 1024 * 1024)
 
@@ -271,8 +307,8 @@ def get_send_original_link(config: Dict[str, Any]) -> bool:
 
 
 def get_audio_send_mode(config: Dict[str, Any]) -> str:
-    value = (config.get("audio_send_mode") or "").strip().lower()
-    if value in ("auto", "upload", "url"):
+    value = config_str(config.get("audio_send_mode")).strip().lower()
+    if value in AUDIO_SEND_MODES:
         return value
     return DEFAULT_AUDIO_SEND_MODE
 
@@ -296,14 +332,16 @@ def get_auto_check_interval_seconds(config: Dict[str, Any]) -> int:
 
 
 def strip_html(text: str) -> str:
-    text = unescape(text or "")
-    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    # Remove real tags first and unescape entities afterwards, so that escaped
+    # text such as "&lt;b&gt;" survives as a literal "<b>".
+    text = (text or "").replace("\r\n", "\n").replace("\r", "\n")
     text = re.sub(r"(?i)<br\s*/?>", "\n", text)
     text = re.sub(r"(?i)</p\s*>", "\n", text)
     text = re.sub(r"(?i)<p\s*>", "", text)
     text = re.sub(r"(?i)</li\s*>", "\n", text)
     text = re.sub(r"(?i)<li\s*>", "- ", text)
     text = TAG_RE.sub("", text)
+    text = unescape(text)
     text = re.sub(r"[ \t]+\n", "\n", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
@@ -317,18 +355,28 @@ def get_entry_id(entry: Dict[str, Any]) -> str:
     return f"{entry.get('title', '')}|{entry.get('published', '')}"
 
 
+def is_audio_link(href: Any, link_type: Any) -> bool:
+    if not href:
+        return False
+    if config_str(link_type).strip().lower().startswith("audio/"):
+        return True
+    try:
+        path = urlparse(str(href)).path
+    except ValueError:
+        return False
+    return path.lower().endswith(".mp3")
+
+
 def get_audio_url(entry: Dict[str, Any]) -> Optional[str]:
     for enc in entry.get("enclosures", []) or []:
         href = enc.get("href") or enc.get("url")
-        enc_type = enc.get("type", "")
-        if href and (enc_type.startswith("audio/") or href.endswith(".mp3")):
+        if is_audio_link(href, enc.get("type")):
             return href
     for link in entry.get("links", []) or []:
         if link.get("rel") != "enclosure":
             continue
         href = link.get("href")
-        link_type = link.get("type", "")
-        if href and (link_type.startswith("audio/") or href.endswith(".mp3")):
+        if is_audio_link(href, link.get("type")):
             return href
     return None
 
@@ -356,8 +404,34 @@ def get_image_url(entry: Dict[str, Any], feed: Dict[str, Any]) -> Optional[str]:
     return None
 
 
+def is_retryable_download_error(exc: requests.RequestException) -> bool:
+    response = getattr(exc, "response", None)
+    # A Response with an error status is falsy, so compare with None explicitly.
+    if response is None:
+        return True
+    status = response.status_code
+    if 400 <= status < 500 and status not in NON_RETRYABLE_EXEMPT_STATUSES:
+        return False
+    return True
+
+
+def fetch_feed(rss_url: str) -> Any:
+    with requests.get(
+        rss_url,
+        headers=HTTP_HEADERS,
+        timeout=DEFAULT_DOWNLOAD_TIMEOUT,
+    ) as response:
+        response.raise_for_status()
+        content = response.content
+        response_headers = {"content-location": response.url or rss_url}
+        content_type = response.headers.get("Content-Type")
+        if content_type:
+            response_headers["content-type"] = content_type
+    return feedparser.parse(content, response_headers=response_headers)
+
+
 def download_to_temp(url: str, suffix: str, max_bytes: int) -> str:
-    headers = {"User-Agent": "tg-podcast-bot/1.0"}
+    headers = HTTP_HEADERS
     last_exc = None
     for attempt in range(1, DEFAULT_DOWNLOAD_RETRIES + 1):
         try:
@@ -401,6 +475,8 @@ def download_to_temp(url: str, suffix: str, max_bytes: int) -> str:
             raise
         except requests.RequestException as exc:
             last_exc = exc
+            if not is_retryable_download_error(exc):
+                raise
             if attempt >= DEFAULT_DOWNLOAD_RETRIES:
                 raise
             delay = DEFAULT_DOWNLOAD_RETRY_BASE_SECONDS ** attempt
@@ -432,7 +508,13 @@ def transcode_audio(input_path: str, bitrate_kbps: int) -> str:
         output.name,
     ]
     try:
-        subprocess.run(command, check=True)
+        subprocess.run(command, check=True, timeout=TRANSCODE_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired as exc:
+        try:
+            os.remove(output.name)
+        except OSError:
+            pass
+        raise RuntimeError("ffmpeg timed out while transcoding audio.") from exc
     except FileNotFoundError as exc:
         try:
             os.remove(output.name)
@@ -474,7 +556,19 @@ def create_thumbnail(input_path: str) -> Optional[str]:
                 output.name,
             ]
             try:
-                subprocess.run(command, check=True)
+                subprocess.run(command, check=True, timeout=FFMPEG_SHORT_TIMEOUT_SECONDS)
+            except subprocess.TimeoutExpired:
+                # Do not try the remaining size/quality variants: they would
+                # most likely time out too.
+                logging.warning("ffmpeg timed out while creating thumbnail.")
+                for path in (output.name, best_path):
+                    if not path:
+                        continue
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
+                return None
             except FileNotFoundError as exc:
                 try:
                     os.remove(output.name)
@@ -544,7 +638,10 @@ def get_audio_duration_seconds(path: str) -> float:
             check=True,
             capture_output=True,
             text=True,
+            timeout=FFMPEG_SHORT_TIMEOUT_SECONDS,
         )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("ffprobe timed out while reading duration.") from exc
     except FileNotFoundError as exc:
         raise RuntimeError("ffprobe not found. Install ffmpeg to use transcoding.") from exc
     except subprocess.CalledProcessError as exc:
@@ -566,6 +663,31 @@ def choose_transcode_bitrate_kbps(duration_seconds: float, max_upload_bytes: int
     if bitrate_kbps < DEFAULT_TRANSCODE_MIN_KBPS:
         return DEFAULT_TRANSCODE_MIN_KBPS
     return bitrate_kbps
+
+
+def get_entry_timestamp(entry: Dict[str, Any]) -> Optional[int]:
+    for key in ("published_parsed", "updated_parsed"):
+        value = entry.get(key)
+        if not value:
+            continue
+        try:
+            # feedparser returns UTC struct_time values.
+            return calendar.timegm(value)
+        except (TypeError, ValueError, OverflowError):
+            continue
+    return None
+
+
+def order_entries_newest_first(entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    entries = list(entries)
+    timestamps = [get_entry_timestamp(entry) for entry in entries]
+    if any(timestamp is None for timestamp in timestamps):
+        if entries and any(timestamp is not None for timestamp in timestamps):
+            logging.info("Some RSS entries have no date; keeping feed order.")
+        return entries
+    # sorted() is stable, so entries with equal dates keep their feed order.
+    order = sorted(range(len(entries)), key=lambda index: -timestamps[index])
+    return [entries[index] for index in order]
 
 
 def should_fallback_to_download(error: Exception) -> bool:
@@ -638,10 +760,20 @@ def get_source_size_bytes(source) -> Optional[int]:
         return None
 
 
-def parse_config_value(raw_value: str) -> Any:
+def parse_config_value(raw_value: str, key: Optional[str] = None) -> Any:
     raw_value = raw_value.strip()
     if not raw_value:
         return ""
+    if key in STRING_CONFIG_KEYS:
+        # Keep numeric text and "null" as strings; only unwrap a JSON string.
+        if len(raw_value) >= 2 and raw_value[0] == raw_value[-1] == '"':
+            try:
+                decoded = json.loads(raw_value)
+            except json.JSONDecodeError:
+                return raw_value
+            if isinstance(decoded, str):
+                return decoded
+        return raw_value
     if raw_value.lower() in ("true", "false", "null"):
         try:
             return json.loads(raw_value.lower())
@@ -656,15 +788,19 @@ def parse_config_value(raw_value: str) -> Any:
 
 
 def get_language(config: Dict[str, Any]) -> str:
-    language = (config.get("language") or "").strip().lower()
+    language = config_str(config.get("language")).strip().lower()
     if language in SUPPORTED_LANGUAGES:
         return language
     return DEFAULT_LANGUAGE
 
 
-def t(language: str, key: str, **kwargs: Any) -> str:
+def t(language: str, message_key: str, /, **kwargs: Any) -> str:
+    # message_key is positional-only so templates may use any placeholder
+    # name, including {key}.
     catalog = MESSAGES.get(language) or MESSAGES[DEFAULT_LANGUAGE]
-    template = catalog.get(key) or MESSAGES[DEFAULT_LANGUAGE].get(key, key)
+    template = catalog.get(message_key) or MESSAGES[DEFAULT_LANGUAGE].get(
+        message_key, message_key
+    )
     return template.format(**kwargs)
 
 
@@ -710,18 +846,8 @@ def build_thumbnail(image_url: str, max_bytes: int) -> Optional[str]:
             max_bytes,
         )
     except AudioTooLargeError as exc:
-        logging.warning(
-            "Thumbnail source too large: %s. Trying direct compression.",
-            exc,
-        )
-        try:
-            return create_thumbnail(image_url)
-        except Exception as fallback_exc:
-            logging.warning(
-                "Failed to create thumbnail from URL: %s",
-                fallback_exc,
-            )
-            return None
+        logging.warning("Thumbnail source too large, skipping thumbnail: %s", exc)
+        return None
     except requests.RequestException as exc:
         logging.warning("Failed to download thumbnail: %s", exc)
         return None
@@ -753,7 +879,7 @@ async def publish_entry(
     performer = (feed.get("title") or "").strip() or None
     audio_url = get_audio_url(entry)
     if not audio_url:
-        raise RuntimeError("Audio URL not found for entry")
+        raise NoAudioError("Audio URL not found for entry")
 
     base_caption = format_caption(entry)
     text = format_text(entry)
@@ -903,24 +1029,34 @@ async def publish_entry(
     audio_caption: Optional[str] = base_caption
     fallback_text = text
 
+    async def send_fallback_link() -> None:
+        await call_telegram_once(
+            "send_message",
+            bot.send_message,
+            chat_id=channel,
+            text=build_fallback_message(fallback_text, audio_url, language),
+        )
+
     async def upload_from_url() -> None:
         logging.info("Uploading audio file from URL.")
         await report_status("uploading_audio")
+        # Without transcoding a file above the upload limit can never be sent,
+        # so stop downloading as soon as it crosses that limit.
+        download_limit = (
+            max_source_bytes
+            if transcode_enabled
+            else min(max_source_bytes, max_upload_bytes)
+        )
         try:
             audio_path = await asyncio.to_thread(
                 download_to_temp,
                 audio_url,
                 ".mp3",
-                max_source_bytes,
+                download_limit,
             )
         except AudioTooLargeError as too_large:
             logging.warning("Audio too large to upload: %s", too_large)
-            await call_telegram_once(
-                "send_message",
-                bot.send_message,
-                chat_id=channel,
-                text=build_fallback_message(fallback_text, audio_url, language),
-            )
+            await send_fallback_link()
         else:
             transcoded_path = None
             try:
@@ -928,16 +1064,7 @@ async def publish_entry(
                     transcoded_path = await maybe_transcode(audio_path)
                 except Exception as exc:
                     logging.warning("Transcode failed: %s", exc)
-                    await call_telegram_once(
-                        "send_message",
-                        bot.send_message,
-                        chat_id=channel,
-                        text=build_fallback_message(
-                            fallback_text,
-                            audio_url,
-                            language,
-                        ),
-                    )
+                    await send_fallback_link()
                     return
                 caption = audio_caption
                 if transcoded_path and send_original_link:
@@ -947,22 +1074,24 @@ async def publish_entry(
                         language,
                     )
                 path_to_send = transcoded_path or audio_path
+                try:
+                    size_to_send = os.path.getsize(path_to_send)
+                except OSError:
+                    size_to_send = 0
+                if size_to_send > max_upload_bytes:
+                    logging.warning(
+                        "Audio file is above the upload limit: %s bytes",
+                        size_to_send,
+                    )
+                    await send_fallback_link()
+                    return
                 with open(path_to_send, "rb") as audio_file:
                     await send_audio_with(audio_file, caption)
             except NetworkError as net_exc:
                 if "Request Entity Too Large" not in str(net_exc):
                     raise
                 logging.warning("Telegram upload limit exceeded.")
-                await call_telegram_once(
-                    "send_message",
-                    bot.send_message,
-                    chat_id=channel,
-                    text=build_fallback_message(
-                        fallback_text,
-                        audio_url,
-                        language,
-                    ),
-                )
+                await send_fallback_link()
             finally:
                 if transcoded_path:
                     try:
@@ -1004,9 +1133,20 @@ async def publish_entry(
                 raise
             logging.info("Falling back to upload audio file from URL.")
             await upload_from_url()
-    except Exception:
+    except Exception as exc:
         message_id = getattr(cover_message, "message_id", None)
-        if message_id is not None:
+        # TimedOut is a NetworkError and BadRequest is one too in PTB. Only a
+        # NetworkError that is not a BadRequest is ambiguous: Telegram may have
+        # accepted the message, so deleting the cover could leave an orphaned
+        # audio post.
+        ambiguous = isinstance(exc, NetworkError) and not isinstance(exc, BadRequest)
+        if message_id is not None and ambiguous:
+            logging.warning(
+                "Keeping cover message %s after an ambiguous error; "
+                "check the channel for a possible duplicate.",
+                message_id,
+            )
+        elif message_id is not None:
             try:
                 await call_telegram_once(
                     "delete_orphaned_cover",
@@ -1079,7 +1219,7 @@ async def _publish_new_entries(
     send_original_link = get_send_original_link(config)
     audio_send_mode = get_audio_send_mode(config)
     delay_seconds = get_process_all_delay_seconds(config) if process_all else 0
-    parsed = await asyncio.to_thread(feedparser.parse, rss_url)
+    parsed = await asyncio.to_thread(fetch_feed, rss_url)
     if parsed.bozo:
         if parsed.entries:
             logging.warning(
@@ -1089,12 +1229,12 @@ async def _publish_new_entries(
         else:
             raise RuntimeError(f"RSS parse error: {parsed.bozo_exception}")
 
-    entries = parsed.entries or []
+    entries = order_entries_newest_first(parsed.entries or [])
     if not entries:
         return 0
 
-    last_id = (config.get("last_published_id") or "").strip()
-    process_all_last_id = (config.get("process_all_last_id") or "").strip()
+    last_id = config_str(config.get("last_published_id")).strip()
+    process_all_last_id = config_str(config.get("process_all_last_id")).strip()
     found_last = False
     new_entries: List[Dict[str, Any]] = []
 
@@ -1158,7 +1298,22 @@ async def _publish_new_entries(
             config["process_all_last_id"] = entry_id
         save_config(config_path, config)
 
+    published_count = 0
     for index, entry in enumerate(new_entries):
+        entry_id = get_entry_id(entry)
+        if not get_audio_url(entry):
+            # A permanent problem: retrying would block every later episode.
+            title = config_str(entry.get("title")).strip() or entry_id
+            logging.warning("Skipping entry %s without audio: %s", entry_id, title)
+            if status_callback:
+                try:
+                    await status_callback(
+                        t(language, "skipped_no_audio", title=title)
+                    )
+                except Exception as exc:
+                    logging.warning("Failed to send status message: %s", exc)
+            await save_progress(entry_id)
+            continue
         await publish_entry(
             bot,
             config["channel"],
@@ -1173,12 +1328,13 @@ async def _publish_new_entries(
             language,
             status_callback,
         )
-        await save_progress(get_entry_id(entry))
+        await save_progress(entry_id)
+        published_count += 1
         if process_all and delay_seconds > 0 and index < len(new_entries) - 1:
             logging.info("Sleeping %s seconds before next entry.", delay_seconds)
             await asyncio.sleep(delay_seconds)
 
-    return len(new_entries)
+    return published_count
 
 
 async def safe_reply(update: Update, text: str) -> None:
@@ -1431,8 +1587,19 @@ async def update_config(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                     if not key:
                         reply_text = t(language, "config_key_missing")
                     else:
-                        value = parse_config_value(value_raw)
-                        if key == "admin_ids" and not isinstance(value, list):
+                        value = parse_config_value(value_raw, key)
+                        allowed = CONFIG_ALLOWED_VALUES.get(key)
+                        if allowed is not None:
+                            value = value.strip().lower()
+                        if allowed is not None and value not in allowed:
+                            reply_text = t(
+                                language,
+                                "config_value_invalid",
+                                name=key,
+                                value=value,
+                                allowed=", ".join(allowed),
+                            )
+                        elif key == "admin_ids" and not isinstance(value, list):
                             reply_text = t(language, "admin_ids_list_required")
                         else:
                             if key == "admin_ids":
@@ -1442,6 +1609,11 @@ async def update_config(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                             else:
                                 config[key] = value
                                 save_config(config_path, config)
+                                if key in AUTO_CHECK_CONFIG_KEYS:
+                                    reschedule_auto_check(context, config_path, config)
+                                if key == "language":
+                                    # Answer in the new language, like /set_language.
+                                    language = value
                                 if key == "bot_token":
                                     reply_text = t(language, "bot_token_updated")
                                 else:
@@ -1519,6 +1691,32 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await safe_reply(update, "\n".join(lines))
 
 
+def schedule_auto_check_job(job_queue, config_path: str, interval: int) -> None:
+    for job in job_queue.get_jobs_by_name(AUTO_CHECK_JOB_NAME):
+        job.schedule_removal()
+    # A positive first delay: first=0 is not reliable with PTB's APScheduler.
+    job_queue.run_repeating(
+        auto_check_job,
+        interval=interval,
+        first=interval,
+        data={"config_path": config_path, "interval": interval},
+        name=AUTO_CHECK_JOB_NAME,
+    )
+
+
+def reschedule_auto_check(context, config_path: str, config: Dict[str, Any]) -> None:
+    job_queue = getattr(context, "job_queue", None)
+    if job_queue is None:
+        return
+    interval = get_auto_check_interval_seconds(config)
+    schedule_auto_check_job(job_queue, config_path, interval)
+    logging.info(
+        "Auto-check rescheduled: enabled=%s, every %s seconds.",
+        get_auto_check_enabled(config),
+        interval,
+    )
+
+
 async def auto_check_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     config_path = context.job.data["config_path"]
     try:
@@ -1532,17 +1730,11 @@ async def auto_check_job(context: ContextTypes.DEFAULT_TYPE) -> None:
 
     interval = get_auto_check_interval_seconds(config)
     current_interval = context.job.data.get("interval")
-    if interval != current_interval and interval > 0:
+    if interval != current_interval:
+        # The interval was changed by editing the file; reschedule and still
+        # run the check that is due now.
         logging.info("Rescheduling auto-check to %s seconds.", interval)
-        context.application.job_queue.run_repeating(
-            auto_check_job,
-            interval=interval,
-            first=interval,
-            data={"config_path": config_path, "interval": interval},
-            name="auto_check",
-        )
-        context.job.schedule_removal()
-        return
+        schedule_auto_check_job(context.job_queue, config_path, interval)
 
     if not config.get("channel") or not config.get("rss_url"):
         logging.warning("Auto-check skipped: channel or rss_url not set.")
@@ -1567,6 +1759,11 @@ async def auto_check_job(context: ContextTypes.DEFAULT_TYPE) -> None:
             logging.info("Auto-check published %s new entries.", count)
     except Exception:
         logging.exception("Auto-check failed")
+
+
+async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    # update may be None for jobs and background tasks; never echo it to users.
+    logging.error("Unhandled error", exc_info=context.error)
 
 
 def main() -> None:
@@ -1605,16 +1802,18 @@ def main() -> None:
     application.add_handler(CommandHandler("set_language", set_language))
     application.add_handler(CommandHandler("help", help_command))
 
-    if get_auto_check_enabled(config):
-        interval = get_auto_check_interval_seconds(config)
-        application.job_queue.run_repeating(
-            auto_check_job,
-            interval=interval,
-            first=interval,
-            data={"config_path": config_path, "interval": interval},
-            name="auto_check",
-        )
-        logging.info("Auto-check enabled: every %s seconds.", interval)
+    application.add_error_handler(error_handler)
+
+    # The job is scheduled even when auto-check is disabled, so enabling it in
+    # the config later takes effect without a restart. A disabled tick does
+    # nothing.
+    interval = get_auto_check_interval_seconds(config)
+    schedule_auto_check_job(application.job_queue, config_path, interval)
+    logging.info(
+        "Auto-check %s: every %s seconds.",
+        "enabled" if get_auto_check_enabled(config) else "disabled",
+        interval,
+    )
 
     application.run_polling()
 
