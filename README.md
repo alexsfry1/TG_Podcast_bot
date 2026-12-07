@@ -64,7 +64,7 @@ CONFIG_PATH=/path/to/config.json python main.py
 - `/reset_process_all` — clears `process_all_last_id` so `/process_all_podcast` starts from the beginning.
 - `/add_admin <user_id>` — adds a user ID to admin list (admin-only).
 - `/remove_admin <user_id>` — removes a user ID from admin list (admin-only).
-- `/update_config ключ:значение` — updates any config field (admin-only). Values can be JSON (numbers, booleans, arrays).
+- `/update_config ключ:значение` — updates any config field (admin-only). Values can be JSON (numbers, booleans, arrays). String fields (`bot_token`, `rss_url`, `last_published_id`, `process_all_last_id`, `language`, `audio_send_mode`) are always stored as text, so a numeric episode ID stays a string; a JSON string in quotes is unwrapped. `language` and `audio_send_mode` accept only their supported values. Changes to `auto_check_*` take effect immediately.
 - `/set_language en|ru` — switches bot language (admin-only).
 - `/help` — shows available commands for your role.
 
@@ -84,18 +84,20 @@ State:
 
 Optional:
 - `language` — `ru` or `en`.
-- `auto_check_enabled` — `true/false` to enable automatic checks.
-- `auto_check_interval_seconds` — interval for automatic checks (default: 86400).
+- `auto_check_enabled` — `true/false` to enable automatic checks. Can be switched without a restart.
+- `auto_check_interval_seconds` — interval for automatic checks (default: 86400). Applied immediately via `/update_config`; when edited in the file directly, the new interval is picked up at the next scheduled check.
 - `max_items_per_run` — limit for `/new_podcast` only.
 - `max_upload_mb` — Telegram upload size limit (default 45 MB).
 - `max_source_mb` — maximum size to download for transcoding.
 - `transcode_enabled` — `true/false` to enable MP3 transcoding.
 - `send_original_link` — append original MP3 link when transcoding is used.
 - `process_all_delay_seconds` — delay between posts in `/process_all_podcast` mode.
+- `max_thumb_source_mb` — maximum cover image size to download for the audio thumbnail (default 15 MB); larger covers are posted without a thumbnail.
+- `audio_send_mode` — `auto` (send by URL, fall back to upload), `url`, or `upload`.
 
 ## How posting works
 
-1. Bot reads RSS and extracts the audio URL, description, and cover.
+1. Bot reads RSS (with a network timeout) and extracts the audio URL, description, and cover. If every episode has a publication date, episodes are ordered by date; otherwise the feed order is used as is (newest first is assumed).
 2. It posts the full-size cover with the episode caption. If this fails, the caption stays on the audio message.
 3. It tries to send audio by URL directly and uses the cover as the player thumbnail.
 4. If Telegram cannot fetch the URL, it downloads and uploads the file.
@@ -103,6 +105,10 @@ Optional:
 6. If still too large, the bot posts a fallback with a link.
 
 Publication runs are serialized, so the automatic check and manual publishing commands cannot publish the same batch concurrently. Progress is saved after every successfully published episode.
+
+Episodes without a supported audio enclosure are skipped permanently (logged and reported to the admin) so they cannot block later episodes; an episode fixed in the feed afterwards is not picked up again. Any other publishing error stops the run, and the next run retries the same episode.
+
+If Telegram does not answer in time (an ambiguous network error), the cover message is kept and the episode is not marked as published: check the channel before rerunning, since Telegram may have accepted the audio.
 
 ## Tests
 
